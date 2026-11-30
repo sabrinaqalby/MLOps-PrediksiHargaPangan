@@ -1,6 +1,7 @@
 name: prediksi-harga-pangan
 
 services:
+
   postgres:
     image: postgres:15-alpine
     container_name: pangan-postgres
@@ -19,7 +20,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-
   mlflow-server:
     build:
       context: .
@@ -27,6 +27,9 @@ services:
     image: pangan-mlflow:1.0
     container_name: pangan-mlflow
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
 
     command:
       - mlflow
@@ -80,6 +83,28 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  model-api:
+    image: pangan-model-api:1.0
+    restart: unless-stopped
+    depends_on:
+      mlflow-server:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          memory: 1g
+    ports:
+      - "8080"
+    networks:
+      - ml-net
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 networks:
   ml-net:

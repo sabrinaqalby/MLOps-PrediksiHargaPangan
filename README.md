@@ -243,3 +243,52 @@ Model tidak ikut disalin ke dalam image `api-service`. Layanan menariknya dari
 Model Registry lewat alamat `http://mlflow-server:5000`, yaitu nama layanan di
 dalam jaringan Docker, bukan alamat IP. Pergantian versi model cukup dilakukan
 dengan memindahkan alias `production` di registry, tanpa membangun ulang image.
+
+## Layanan Inferensi Bawaan MLflow
+
+Selain `api-service` yang ditulis sendiri, sistem menjalankan `model-api`:
+layanan inferensi yang image-nya dihasilkan langsung oleh MLflow dari model
+yang terdaftar di registry, tanpa kode buatan tangan.
+
+### Membangun ulang image model
+
+Dijalankan ketika versi model di registry berganti:
+
+    export MLFLOW_TRACKING_URI=http://localhost:5000
+    mlflow models build-docker \
+      --model-uri "models:/model-harga-pangan-malang@production" \
+      --name pangan-model-api:1.0
+
+### Mengakses endpoint
+
+Layanan ini menyediakan `POST /invocations` untuk prediksi dan `GET /ping`
+untuk pemeriksaan kesehatan.
+
+Porta host tiap replika diberikan otomatis oleh Docker, jadi nomornya dilihat
+dulu:
+
+    docker compose port --index 1 model-api 8080
+
+Menyusun contoh masukan dari data terbaru, lalu mengirimkannya:
+
+    python src/contoh_payload.py --komoditas "Cabai Rawit Merah" \
+      --simpan payload.json
+    curl -s -X POST http://localhost:<porta>/invocations \
+      -H 'Content-Type: application/json' -d @payload.json
+
+Dari dalam jaringan Docker, alamatnya cukup `http://model-api:8080`. Nama itu
+diterjemahkan bergantian ke seluruh replika yang hidup, sehingga permintaan
+terbagi di antara mereka tanpa perlu load balancer terpisah.
+
+### Mengubah jumlah replika
+
+Secara bawaan tiga replika, diatur lewat `deploy.replicas` pada
+`docker-compose.yaml`. Jumlahnya dapat diubah sewaktu-waktu tanpa menyunting
+berkas apa pun:
+
+    docker compose up -d --scale model-api=5    # naikkan ke lima
+    docker compose up -d --scale model-api=3    # kembalikan ke tiga
+
+Layanan `model-api` sengaja tidak diberi `container_name` dan tidak memakai
+porta host tetap, karena keduanya membuat replikasi gagal: nama kontainer harus
+unik, dan porta host tidak bisa dipakai bersama.
