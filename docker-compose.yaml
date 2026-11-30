@@ -96,10 +96,6 @@ services:
       resources:
         limits:
           memory: 1g
-    environment:
-      # Satu worker per replika. Penskalaan ditangani oleh jumlah
-      # replika, bukan oleh jumlah worker di dalam tiap kontainer.
-      GUNICORN_CMD_ARGS: "--workers 1 --timeout 120"
     ports:
       - "8080"
     networks:
