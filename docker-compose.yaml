@@ -1,7 +1,21 @@
+# Orkestrasi layanan prediksi harga pangan Kota Malang.
+#
+# Tiga layanan dijalankan bersama dalam satu jaringan bridge:
+#   postgres       menyimpan metadata MLflow (eksperimen, run, registry)
+#   mlflow-server  tracking server sekaligus Model Registry
+#   api-service    layanan inferensi yang menarik model dari registry
+#
+# Seluruh sistem dijalankan dengan satu perintah:
+#   docker compose up -d --build
+
 name: prediksi-harga-pangan
 
 services:
 
+  # ------------------------------------------------------------------
+  # Database metadata. Tidak dibuka ke luar karena hanya dipakai oleh
+  # mlflow-server dari dalam jaringan.
+  # ------------------------------------------------------------------
   postgres:
     image: postgres:15-alpine
     container_name: pangan-postgres
@@ -20,6 +34,12 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  # ------------------------------------------------------------------
+  # MLflow tracking server. Alamat databasenya memakai nama layanan
+  # "postgres", bukan alamat IP, sehingga tetap benar meski kontainer
+  # dibuat ulang dan mendapat IP yang berbeda.
+  # ------------------------------------------------------------------
   mlflow-server:
     build:
       context: .
@@ -30,7 +50,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-
+    # Ditulis sebagai daftar, bukan satu baris, agar tiap argumen
+    # diteruskan apa adanya tanpa ditafsirkan ulang oleh shell.
+    #
+    # --allowed-hosts diperlukan karena MLflow menolak permintaan yang
+    # header Host-nya bukan localhost, sebagai pencegahan DNS rebinding.
+    # Di dalam jaringan Docker, api-service memanggil server ini sebagai
+    # "mlflow-server:5000", sehingga nama itu harus diizinkan.
     command:
       - mlflow
       - server
@@ -58,6 +84,12 @@ services:
       retries: 10
       start_period: 40s
 
+  # ------------------------------------------------------------------
+  # Layanan inferensi. Model tidak ikut dibungkus ke dalam image,
+  # melainkan ditarik saat dibutuhkan dari Model Registry lewat nama
+  # layanan mlflow-server, sehingga pergantian versi model tidak
+  # menuntut image baru.
+  # ------------------------------------------------------------------
   api-service:
     build:
       context: .
@@ -84,6 +116,20 @@ services:
       retries: 5
       start_period: 20s
 
+  # ------------------------------------------------------------------
+  # Layanan inferensi bawaan MLflow, dijalankan sebagai tiga replika.
+  #
+  # Image-nya tidak ditulis tangan, melainkan dihasilkan oleh perintah
+  # `mlflow models build-docker` langsung dari model yang terdaftar di
+  # registry, lengkap dengan seluruh dependensinya.
+  #
+  # Dua hal yang wajib diperhatikan agar replikasi dapat berjalan:
+  #   - container_name tidak boleh diisi, karena nama kontainer harus
+  #     unik sementara ketiga replika berasal dari satu definisi.
+  #   - porta host tidak dipatok, cukup disebut porta kontainernya saja,
+  #     supaya tiap replika memperoleh porta host sendiri dan jumlah
+  #     replika dapat diubah tanpa menyunting berkas ini.
+  # ------------------------------------------------------------------
   model-api:
     image: pangan-model-api:1.0
     restart: unless-stopped
@@ -106,13 +152,115 @@ services:
       retries: 5
       start_period: 30s
 
+  # ------------------------------------------------------------------
+  # Pengumpul metrik. Mengambil data dari layanan inferensi dan dari
+  # eksportir kontainer setiap lima belas detik, lalu menyimpannya
+  # selama tujuh hari.
+  # ------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: pangan-prometheus
+    restart: unless-stopped
+    depends_on:
+      - api-service
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - ml-net
+
+  # ------------------------------------------------------------------
+  # Dashboard. Sumber data dan seluruh panelnya disiapkan dari berkas di
+  # folder monitoring/, sehingga dashboard yang sama langsung muncul di
+  # mesin mana pun tanpa ada yang perlu diklik lebih dulu.
+  # ------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: pangan-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - ml-net
+
+  # ------------------------------------------------------------------
+  # Pemantau sumber daya kontainer. Diperlukan karena image layanan
+  # model dihasilkan MLflow dan tidak dapat diinstrumentasi sendiri;
+  # pemakaian CPU dan memorinya hanya terbaca dari luar.
+  #
+  # Peran ini biasanya dipegang cAdvisor, namun cAdvisor gagal membaca
+  # kontainer pada Docker yang memakai containerd dengan storage driver
+  # "overlayfs" karena masih mencari tata letak "overlay2" yang lama.
+  # Angka pemakaian karena itu diambil dari Docker Engine API, sumber
+  # yang sama dengan perintah `docker stats`.
+  #
+  # Image-nya dipinjam dari api-service, yang sudah memuat
+  # prometheus-client, dan script-nya dipasang lewat volume sehingga
+  # tidak ada image tambahan yang perlu dibangun. Soket Docker dipasang
+  # hanya-baca karena eksportir cukup membaca statistik.
+  # ------------------------------------------------------------------
+  eksportir-kontainer:
+    image: pangan-api:1.0
+    container_name: pangan-eksportir
+    restart: unless-stopped
+    depends_on:
+      - api-service
+    command: ["python", "/eksportir/eksportir_kontainer.py"]
+    environment:
+      NAMA_PROYEK: prediksi-harga-pangan
+    volumes:
+      - ./src:/eksportir:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - ml-net
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9100/metrics"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+# --------------------------------------------------------------------
+# Jaringan bridge khusus. Di dalamnya Docker menyediakan DNS internal,
+# sehingga tiap layanan dapat dipanggil memakai namanya sendiri.
+# Nama "model-api" diterjemahkan bergantian ke alamat ketiga replika,
+# sehingga permintaan dari dalam jaringan terbagi di antara mereka.
+# --------------------------------------------------------------------
 networks:
   ml-net:
     driver: bridge
     name: pangan-ml-net
 
+# --------------------------------------------------------------------
+# Volume bernama. Isinya tetap ada setelah kontainer dihentikan maupun
+# dibuat ulang, dan baru hilang bila dihapus sengaja dengan
+# docker compose down -v.
+# --------------------------------------------------------------------
 volumes:
   pg-data:
     name: pangan-pg-data
   mlflow-artifacts:
     name: pangan-mlflow-artifacts
+  prometheus-data:
+    name: pangan-prometheus-data
+  grafana-data:
+    name: pangan-grafana-data

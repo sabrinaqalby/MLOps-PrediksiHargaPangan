@@ -1,0 +1,15 @@
+# Sumber data disiapkan otomatis saat Grafana dinyalakan, sehingga tidak
+# perlu ada yang diklik secara manual sebelum dashboard bisa dipakai.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prom-pangan
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      timeInterval: 15s

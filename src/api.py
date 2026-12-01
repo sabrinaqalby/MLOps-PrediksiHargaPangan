@@ -1,15 +1,24 @@
 import logging
 import os
+import time
 
 import mlflow
 import mlflow.pyfunc
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from mlflow.tracking import MlflowClient
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 
+import metrik
 from predict import bentuk_fitur_inferensi
-from train import FITUR, HORIZON, bentuk_tabel_lebar, muat_data
+from train import (
+    FITUR,
+    HORIZON,
+    bentuk_fitur,
+    bentuk_tabel_lebar,
+    muat_data,
+)
 
 URI_TRACKING = os.environ.get(
     "MLFLOW_TRACKING_URI", "http://mlflow-server:5000"
@@ -34,6 +43,27 @@ app = FastAPI(
     version="1.0",
 )
 
+
+
+@app.middleware("http")
+async def catat_lalu_lintas(request: Request, call_next):
+    jalur = request.url.path
+    if jalur == "/metrics":
+        return await call_next(request)
+
+    mulai = time.perf_counter()
+    respons = await call_next(request)
+    durasi = time.perf_counter() - mulai
+
+    metrik.DURASI.labels(endpoint=jalur).observe(durasi)
+    metrik.PERMINTAAN.labels(
+        endpoint=jalur, status=str(respons.status_code)
+    ).inc()
+    return respons
+
+
+# Model disimpan di memori setelah pemuatan pertama agar permintaan
+# berikutnya tidak perlu mengunduh ulang dari tracking server.
 _model = None
 _keterangan = {}
 
@@ -109,6 +139,8 @@ def muat_model():
             ),
         ) from galat
 
+    metrik.MODEL_VERSI.set(_keterangan["versi"])
+    metrik.MODEL_SIAP.set(1)
     logging.info("Model versi %s siap melayani", _keterangan["versi"])
     return _model, _keterangan
 
@@ -188,12 +220,20 @@ def prediksi_terbaru(komoditas: str | None = None):
         )
 
     keluaran = model.predict(terkini[FITUR].astype(float))
+    hasil = susun_tabel_hasil(terkini, keluaran)
+
+    for catatan in hasil:
+        metrik.catat_prediksi(
+            catatan["komoditas"],
+            catatan["harga_prediksi"],
+            catatan["perubahan_persen"],
+        )
 
     return {
         "model_versi": keterangan["versi"],
         "horizon_hari": HORIZON,
         "jumlah": len(terkini),
-        "hasil": susun_tabel_hasil(terkini, keluaran),
+        "hasil": hasil,
     }
 
 
@@ -210,8 +250,31 @@ def prediksi_dari_masukan(permintaan: Permintaan):
 
     keluaran = model.predict(masukan)
 
+    for _, baris in masukan.iterrows():
+        metrik.catat_fitur(baris.to_dict())
+
     return {
         "model_versi": keterangan["versi"],
         "horizon_hari": HORIZON,
         "harga_prediksi": [int(round(nilai)) for nilai in keluaran],
     }
+
+
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+def siapkan_pemantauan():
+    try:
+        df = muat_data()
+        if df.empty:
+            logging.warning("Data acuan kosong, pemantauan drift dilewati")
+            return
+        metrik.siapkan_acuan(bentuk_fitur(bentuk_tabel_lebar(df)))
+    except Exception as galat:  # noqa: BLE001
+        logging.warning("Acuan drift gagal disiapkan: %s", galat)
+
+
+metrik.MODEL_SIAP.set(0)
+siapkan_pemantauan()
