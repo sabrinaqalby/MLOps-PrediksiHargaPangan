@@ -292,3 +292,121 @@ berkas apa pun:
 Layanan `model-api` sengaja tidak diberi `container_name` dan tidak memakai
 porta host tetap, karena keduanya membuat replikasi gagal: nama kontainer harus
 unik, dan porta host tidak bisa dipakai bersama.
+
+## Pemantauan dan Dashboard
+
+Sistem yang sudah berjalan belum tentu sistem yang sehat. Layanan bisa
+tetap menjawab dengan cepat sambil mengeluarkan angka yang sudah
+melenceng, dan itu tidak terlihat dari log maupun dari status kontainer.
+Karena itu tiga hal dipantau sekaligus: kesehatan layanan, keluaran
+model, dan pergeseran data yang masuk.
+
+Pemantauannya dijalankan bersama layanan lain lewat `docker compose`,
+dengan tiga komponen tambahan:
+
+| Komponen | Porta | Tugas |
+|---|---|---|
+| `prometheus` | 9090 | mengambil dan menyimpan metrik, retensi 7 hari |
+| `grafana` | 3000 | menampilkan dashboard |
+| `eksportir-kontainer` | 9100 | membaca pemakaian CPU dan memori tiap kontainer |
+
+### Menjalankan
+
+```bash
+docker compose up -d
+```
+
+Setelah seluruh kontainer sehat, dashboard dibuka di
+`http://localhost:3000`, menu Dashboards → **Pemantauan Prediksi Harga
+Pangan**. Tidak perlu membuat panel sendiri: sumber data dan seluruh
+panel disiapkan dari berkas di folder `monitoring/`, sehingga dashboard
+yang sama langsung muncul di mesin mana pun.
+
+Prometheus dibuka di `http://localhost:9090`. Halaman Status → Targets
+memperlihatkan ketiga sumber metrik beserta keadaannya.
+
+### Metrik yang dikumpulkan
+
+Layanan inferensi diinstrumentasi dengan `prometheus_client`. Definisi
+metriknya dipisah ke `src/metrik.py` agar `src/api.py` tetap mudah
+dibaca.
+
+| Metrik | Jenis | Keterangan |
+|---|---|---|
+| `pangan_permintaan_total` | Counter | jumlah permintaan per endpoint dan status |
+| `pangan_durasi_permintaan_detik` | Histogram | lama penanganan permintaan |
+| `pangan_prediksi_harga_rupiah` | Histogram | sebaran harga hasil prediksi per komoditas |
+| `pangan_prediksi_perubahan_persen` | Histogram | sebaran perubahan harga yang diprediksi |
+| `pangan_model_versi`, `pangan_model_siap` | Gauge | versi model yang dilayani dan kesiapannya |
+| `pangan_psi_fitur` | Gauge | PSI tiap fitur masukan terhadap data latih |
+| `pangan_fitur_jendela_rata`, `pangan_fitur_acuan_rata` | Gauge | rata-rata fitur pada permintaan terakhir dan pada data latih |
+| `pangan_kontainer_cpu_persen`, `pangan_kontainer_memori_bytes` | Gauge | pemakaian sumber daya tiap kontainer |
+
+Seluruh metrik layanan tersedia di `http://localhost:8000/metrics`.
+
+### Pemantauan pergeseran data
+
+Pergeseran diukur dengan Population Stability Index. Nilai tiap fitur
+pada data latih dibagi menjadi sepuluh kelompok berukuran sama, lalu
+proporsi isi tiap kelompok dibandingkan dengan proporsi pada tiga ratus
+permintaan terakhir. Pembandingnya data latih, bukan rata-rata berjalan,
+supaya yang diukur adalah jarak terhadap kondisi saat model dibuat.
+
+Ambang yang dipakai mengikuti kesepakatan yang lazim:
+
+| PSI | Tafsiran |
+|---|---|
+| di bawah 0,10 | distribusi stabil |
+| 0,10 – 0,20 | pergeseran sedang, perlu diamati |
+| di atas 0,20 | pergeseran berarti, model perlu ditinjau |
+
+Yang dicatat hanya fitur dari `POST /prediksi`, satu-satunya endpoint
+yang fiturnya benar-benar dikirim pemanggil. `GET /prediksi` tidak ikut
+dicatat karena selalu memakai baris terbaru tiap komoditas; nilainya
+sama setiap kali dipanggil, sehingga kalau ikut masuk jendela
+pengamatan, distribusinya menumpuk dan PSI naik tanpa ada pergeseran
+yang sungguhan terjadi.
+
+### Membangkitkan beban
+
+Dashboard tidak berguna bila tidak ada lalu lintas yang diamati.
+`src/uji_beban.py` mengirim permintaan terus-menerus selama rentang
+waktu tertentu, dengan masukan diambil acak dari riwayat data agar
+nilainya beragam.
+
+```bash
+# Lalu lintas normal
+python src/uji_beban.py --durasi 420 --laju 6
+
+# Menirukan lonjakan harga 25 persen
+python src/uji_beban.py --durasi 300 --laju 6 --geser 25
+```
+
+Opsi `--geser` menaikkan fitur harga sekian persen. Pada pengujian
+dengan pergeseran 25 persen, PSI kelima fitur harga naik dari kisaran
+0,02 menjadi di atas 1,1, sementara `simpangan_7` dan `selisih_nasional`
+tetap di bawah 0,02. Keduanya memang tidak ikut naik karena merupakan
+selisih antar-harga, bukan tingkat harga, dan menaikkan semua harga
+secara serentak tidak mengubah jaraknya. Dengan begitu PSI tidak hanya
+memberi tahu bahwa ada pergeseran, tetapi juga menunjuk fitur mana yang
+bergeser.
+
+### Catatan pemakaian sumber daya
+
+Layanan model dijalankan dari image yang dihasilkan MLflow, sehingga
+tidak dapat diinstrumentasi dari dalam dan pemakaian sumber dayanya
+hanya terbaca dari luar. Peran itu biasanya dipegang cAdvisor, namun
+cAdvisor gagal membaca kontainer pada Docker yang menyimpan image lewat
+containerd dengan storage driver `overlayfs`, karena masih mencari tata
+letak `overlay2` yang lama:
+
+```
+failed to identify the read-write layer ID for container <id>
+```
+
+Cgroup tiap kontainer terbaca, tetapi kontainernya gagal didaftarkan dan
+tidak ada opsi yang dapat melewatinya. Angka pemakaian karena itu
+diambil langsung dari Docker Engine API oleh `src/eksportir_kontainer.py`,
+sumber yang sama dengan perintah `docker stats`. Nama kontainer ikut
+terbaca apa adanya, bukan berupa hash cgroup, dan tidak ada kontainer
+yang perlu dijalankan dengan hak istimewa.

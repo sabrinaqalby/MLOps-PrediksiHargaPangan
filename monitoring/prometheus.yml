@@ -1,0 +1,39 @@
+# Konfigurasi pengambilan metrik.
+#
+# Interval 15 detik dipilih sebagai jalan tengah: cukup rapat untuk
+# menangkap lonjakan latensi yang berlangsung belasan detik, namun tidak
+# membebani layanan yang sedang melayani permintaan sungguhan.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    proyek: prediksi-harga-pangan
+
+scrape_configs:
+
+  # Layanan inferensi yang diinstrumentasi dengan prometheus_client.
+  # Di sinilah metrik model berada: sebaran nilai prediksi dan
+  # statistik pergeseran fitur masukan.
+  - job_name: api-inferensi
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api-service:8000"]
+        labels:
+          layanan: api-service
+
+  # Pemakaian CPU dan memori seluruh kontainer, termasuk ketiga replika
+  # layanan model yang tidak bisa diinstrumentasi sendiri karena
+  # image-nya dihasilkan MLflow. Angkanya dibaca dari Docker Engine API
+  # oleh eksportir sendiri; cAdvisor tidak dipakai karena belum
+  # mendukung storage driver overlayfs milik containerd.
+  - job_name: kontainer
+    static_configs:
+      - targets: ["eksportir-kontainer:9100"]
+
+  # Prometheus memantau dirinya sendiri, dipakai memastikan proses
+  # pengambilan metriknya sendiri sehat.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
